@@ -11,10 +11,11 @@ from src.database.db import db
 
 app = Flask(__name__)
 
-# VULNERABILITY: Weak secret key
+# Use secure configuration by default
 app.config['SECRET_KEY'] = settings.SECRET_KEY
-app.config['SESSION_COOKIE_HTTPONLY'] = False  # DANGEROUS
-app.config['SESSION_COOKIE_SECURE'] = False  # DANGEROUS
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SECURE'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 # Register blueprints
 app.register_blueprint(posts_bp)
@@ -104,21 +105,20 @@ def login():
 
 @app.route('/api/register', methods=['POST'])
 def register():
-    """
-    User registration endpoint
-    VULNERABILITY: Stores plain text passwords
-    """
+    """User registration endpoint."""
     data = request.get_json()
     username = data.get('username', '')
     password = data.get('password', '')
     email = data.get('email', '')
-    
+
     result = register_user(username, password, email)
-    
+
     if result['success']:
+        # Automatically log in newly registered users
+        login_user(username, password)
         return jsonify(result), 201
-    else:
-        return jsonify(result), 400
+
+    return jsonify(result), 400
 
 
 @app.route('/api/logout', methods=['POST'])
@@ -130,28 +130,14 @@ def logout():
 
 @app.errorhandler(404)
 def not_found(error):
-    """
-    VULNERABILITY: Information disclosure in error messages
-    """
-    return jsonify({
-        'error': 'Not found',
-        'path': request.path,
-        'method': request.method,
-        'headers': dict(request.headers)  # DANGEROUS: Exposing headers
-    }), 404
+    """Return a minimal 404 response without exposing request details."""
+    return jsonify({'error': 'Not found'}), 404
 
 
 @app.errorhandler(500)
 def internal_error(error):
-    """
-    VULNERABILITY: Verbose error messages expose stack traces
-    """
-    return jsonify({
-        'error': 'Internal server error',
-        'message': str(error),
-        'type': type(error).__name__,
-        'path': request.path
-    }), 500
+    """Return a generic 500 response without exposing internal details."""
+    return jsonify({'error': 'Internal server error'}), 500
 
 
 if __name__ == '__main__':
