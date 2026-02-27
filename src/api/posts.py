@@ -1,16 +1,17 @@
-"""Blog posts API with security vulnerabilities"""
+"""Blog posts API with improved security."""
 from flask import Blueprint, request, jsonify, render_template_string, session
+from markupsafe import escape
 from src.database.db import db
-from src.auth.login import require_login
+from src.auth.login import require_login, require_admin
 
 posts_bp = Blueprint('posts', __name__)
 
 
 @posts_bp.route('/api/posts', methods=['GET'])
 def get_posts():
-    """Get all blog posts"""
+    """Get all blog posts."""
     posts = db.get_all_posts()
-    
+
     posts_list = []
     for post in posts:
         posts_list.append({
@@ -20,15 +21,15 @@ def get_posts():
             'author_id': post[3],
             'created_at': post[4]
         })
-    
+
     return jsonify({'posts': posts_list})
 
 
 @posts_bp.route('/api/posts/<int:post_id>', methods=['GET'])
 def get_post(post_id):
-    """Get a specific post"""
+    """Get a specific post."""
     post = db.get_post_by_id(post_id)
-    
+
     if post:
         return jsonify({
             'id': post[0],
@@ -37,37 +38,30 @@ def get_post(post_id):
             'author_id': post[3],
             'created_at': post[4]
         })
-    
+
     return jsonify({'error': 'Post not found'}), 404
 
 
 @posts_bp.route('/api/posts', methods=['POST'])
 @require_login
 def create_post():
-    """
-    VULNERABILITY: No input sanitization for XSS
-    Content is stored as-is without filtering
-    """
-    data = request.get_json()
+    """Create a new post (requires authentication)."""
+    data = request.get_json() or {}
     title = data.get('title', '')
     content = data.get('content', '')
     author_id = session.get('user_id')
-    
-    # DANGEROUS: No sanitization of user input
+
     post_id = db.create_post(title, content, author_id)
-    
+
     return jsonify({'success': True, 'post_id': post_id}), 201
 
 
 @posts_bp.route('/api/posts/search', methods=['GET'])
 def search_posts():
-    """
-    VULNERABILITY: SQL Injection in search
-    """
+    """Search posts safely."""
     search_term = request.args.get('q', '')
-    
+
     try:
-        # Calls vulnerable search_posts method
         results = db.search_posts(search_term)
         
         posts_list = []
@@ -79,55 +73,64 @@ def search_posts():
                 'author_id': post[3],
                 'created_at': post[4]
             })
-        
+
         return jsonify({'posts': posts_list})
     except Exception as e:
-        # VULNERABILITY: Verbose error messages
-        return jsonify({'error': str(e), 'query': search_term}), 500
+        return jsonify({'error': 'Search failed'}), 500
 
 
 @posts_bp.route('/posts/<int:post_id>/view', methods=['GET'])
 def view_post(post_id):
-    """
-    VULNERABILITY: XSS through template rendering
-    Renders user content directly without escaping
-    """
+    """Render a post with escaping to prevent XSS."""
     post = db.get_post_by_id(post_id)
-    
-    if post:
-        # DANGEROUS: User content rendered directly in HTML without escaping
-        template = f"""
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>{post[1]}</title>
-        </head>
-        <body>
-            <h1>{post[1]}</h1>
-            <div>
-                {post[2]}
-            </div>
-            <p><small>Posted by User #{post[3]}</small></p>
-        </body>
-        </html>
-        """
-        return render_template_string(template)
-    
-    return "Post not found", 404
+
+    if not post:
+        return "Post not found", 404
+
+    title = escape(post[1])
+    content = escape(post[2])
+
+    template = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>{title}</title>
+    </head>
+    <body>
+        <h1>{title}</h1>
+        <div>
+            {content}
+        </div>
+        <p><small>Posted by User #{post[3]}</small></p>
+    </body>
+    </html>
+    """
+    return render_template_string(template)
 
 
 @posts_bp.route('/api/posts/<int:post_id>', methods=['DELETE'])
+@require_login
 def delete_post(post_id):
-    """
-    VULNERABILITY: Broken access control
-    No permission check - any user can delete any post
-    """
+    """Delete a post only if the requester is the owner or an admin."""
+    post = db.get_post_by_id(post_id)
+
+    if not post:
+        return jsonify({'error': 'Post not found'}), 404
+
+    user_id = session.get('user_id')
+    requesting_user = db.get_user_by_id(user_id)
+
+    if not requesting_user:
+        return jsonify({'error': 'Authentication required'}), 401
+
+    is_admin = bool(requesting_user[4])
+    if post[3] != user_id and not is_admin:
+        return jsonify({'error': 'Forbidden'}), 403
+
     conn = db.get_connection()
     cursor = conn.cursor()
-    
-    # DANGEROUS: No authorization check
-    cursor.execute(f"DELETE FROM posts WHERE id={post_id}")
+    cursor.execute("DELETE FROM posts WHERE id = ?", (post_id,))
     conn.commit()
     conn.close()
-    
+
     return jsonify({'success': True, 'message': 'Post deleted'})

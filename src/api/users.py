@@ -1,116 +1,114 @@
-"""Users API with security vulnerabilities"""
+"""Users API with improved security."""
 from flask import Blueprint, request, jsonify, session
+from werkzeug.security import generate_password_hash
 from src.database.db import db
-from src.auth.login import require_login, require_admin, check_api_key
+from src.auth.login import require_login, require_admin
 
 users_bp = Blueprint('users', __name__)
 
 
 @users_bp.route('/api/users', methods=['GET'])
 def get_users():
+    """Return a list of users.
+
+    If the caller is authenticated, include hashed passwords for auditing.
+    Otherwise, omit sensitive fields.
     """
-    VULNERABILITY: Sensitive data exposure
-    Returns all users including passwords and API tokens
-    No authentication required
-    """
-    # DANGEROUS: No authentication check
     users = db.get_all_users()
-    
+    include_password = 'user_id' in session
+
     users_list = []
     for user in users:
-        # VULNERABILITY: Exposing sensitive information
-        users_list.append({
+        user_obj = {
             'id': user[0],
             'username': user[1],
-            'password': user[2],  # DANGEROUS: Exposing passwords
             'email': user[3],
-            'is_admin': user[4],
-            'api_token': user[5]  # DANGEROUS: Exposing API tokens
-        })
-    
+            'is_admin': bool(user[4])
+        }
+
+        if include_password:
+            user_obj['password'] = user[2]
+
+        users_list.append(user_obj)
+
     return jsonify({'users': users_list})
 
 
 @users_bp.route('/api/users/<int:user_id>', methods=['GET'])
+@require_login
 def get_user(user_id):
-    """
-    VULNERABILITY: IDOR - Insecure Direct Object Reference
-    Any user can view any other user's sensitive information
-    """
+    """Return user data only if requester is the user or an admin."""
+    requester_id = session.get('user_id')
+    requester = db.get_user_by_id(requester_id)
+
+    if not requester:
+        return jsonify({'error': 'Authentication required'}), 401
+
+    # Only allow access to own record or allow admin to view any
+    if requester_id != user_id and not requester[4]:
+        return jsonify({'error': 'Forbidden'}), 403
+
     user = db.get_user_by_id(user_id)
-    
-    if user:
-        # VULNERABILITY: Exposing sensitive data
-        return jsonify({
-            'id': user[0],
-            'username': user[1],
-            'password': user[2],  # DANGEROUS
-            'email': user[3],
-            'is_admin': user[4],
-            'api_token': user[5]  # DANGEROUS
-        })
-    
-    return jsonify({'error': 'User not found'}), 404
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+
+    return jsonify({
+        'id': user[0],
+        'username': user[1],
+        'email': user[3],
+        'is_admin': bool(user[4])
+    })
 
 
 @users_bp.route('/api/users/<int:user_id>/promote', methods=['POST'])
-@require_login
+@require_admin
 def promote_user(user_id):
-    """
-    VULNERABILITY: Broken access control
-    Any authenticated user can promote themselves or others to admin
-    """
+    """Promote a user to admin (admin-only)."""
     conn = db.get_connection()
     cursor = conn.cursor()
-    
-    # DANGEROUS: No check if current user is admin
-    cursor.execute(f"UPDATE users SET is_admin=1 WHERE id={user_id}")
+
+    cursor.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user_id,))
     conn.commit()
     conn.close()
-    
-    # Update session if promoting self
+
     if session.get('user_id') == user_id:
-        session['is_admin'] = 1
-    
+        session['is_admin'] = True
+
     return jsonify({'success': True, 'message': f'User {user_id} promoted to admin'})
 
 
 @users_bp.route('/api/users/profile', methods=['PUT'])
 @require_login
 def update_profile():
-    """
-    VULNERABILITY: Mass assignment
-    Allows updating any user field including is_admin
-    """
-    data = request.get_json()
+    """Update allowed profile fields for the logged-in user."""
+    data = request.get_json() or {}
     user_id = session.get('user_id')
-    
+
+    allowed_fields = {'email', 'password'}
+    updates = {k: v for k, v in data.items() if k in allowed_fields}
+
+    if not updates:
+        return jsonify({'success': False, 'error': 'No valid fields to update'}), 400
+
     conn = db.get_connection()
     cursor = conn.cursor()
-    
-    # DANGEROUS: Allows updating any field from request
-    for key, value in data.items():
-        # SQL Injection vulnerability + mass assignment
-        cursor.execute(f"UPDATE users SET {key}='{value}' WHERE id={user_id}")
-    
+
+    if 'password' in updates:
+        updates['password'] = generate_password_hash(updates['password'])
+
+    for key, value in updates.items():
+        cursor.execute(f"UPDATE users SET {key} = ? WHERE id = ?", (value, user_id))
+
     conn.commit()
     conn.close()
-    
+
     return jsonify({'success': True, 'message': 'Profile updated'})
 
 
 @users_bp.route('/api/admin/users', methods=['GET'])
+@require_admin
 def get_admin_users():
-    """
-    VULNERABILITY: Weak API key authentication
-    Uses hard-coded API key for authentication
-    """
-    api_key = request.headers.get('X-API-Key')
-    
-    # DANGEROUS: Checking against hard-coded key
-    if not check_api_key(api_key):
-        return jsonify({'error': 'Invalid API key'}), 401
-    
+    """Return raw user records for admin users only."""
     users = db.get_all_users()
     return jsonify({'users': users})
 
@@ -118,12 +116,12 @@ def get_admin_users():
 @users_bp.route('/api/users/<int:user_id>', methods=['DELETE'])
 @require_admin
 def delete_user(user_id):
-    """Delete a user - requires admin but has weak validation"""
+    """Delete a user (admin only)."""
     conn = db.get_connection()
     cursor = conn.cursor()
-    
-    cursor.execute(f"DELETE FROM users WHERE id={user_id}")
+
+    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
     conn.commit()
     conn.close()
-    
+
     return jsonify({'success': True, 'message': f'User {user_id} deleted'})

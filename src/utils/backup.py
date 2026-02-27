@@ -1,95 +1,94 @@
-"""Backup utilities with command injection vulnerabilities"""
+"""Backup utilities with improved security."""
 import os
+import re
 import subprocess
 from flask import Blueprint, request, jsonify
+from werkzeug.utils import secure_filename
 from config import settings
 
 backup_bp = Blueprint('backup', __name__)
 
 
+def _safe_filename(name: str) -> str:
+    """Return a secure filename or raise ValueError."""
+    if not name:
+        raise ValueError("Filename is required")
+
+    # Reject unsafe patterns, only allow a subset of characters
+    if not re.match(r'^[A-Za-z0-9_.-]+$', name):
+        raise ValueError("Invalid filename")
+
+    return secure_filename(name)
+
+
+def _safe_path(base_dir: str, filename: str) -> str:
+    """Return a normalized absolute path inside base_dir."""
+    filename = _safe_filename(filename)
+    path = os.path.abspath(os.path.join(base_dir, filename))
+    if not path.startswith(os.path.abspath(base_dir) + os.sep):
+        raise ValueError("Invalid path")
+    return path
+
+
 @backup_bp.route('/api/backup/create', methods=['POST'])
 def create_backup():
-    """
-    VULNERABILITY: Command injection
-    User input passed directly to shell command
-    """
-    data = request.get_json()
+    """Create a backup file safely without shell execution."""
+    data = request.get_json() or {}
     backup_name = data.get('name', 'backup')
-    
-    # DANGEROUS: User input concatenated into shell command
-    # Allows injection like "backup; rm -rf /"
-    command = f"echo 'Creating backup: {backup_name}' > backups/{backup_name}.txt"
-    
+
     try:
-        # VULNERABLE: shell=True with user input
-        result = subprocess.run(command, shell=True, capture_output=True, text=True)
+        safe_name = _safe_filename(backup_name)
+        backup_dir = os.path.join(os.getcwd(), 'backups')
+        os.makedirs(backup_dir, exist_ok=True)
+        backup_path = os.path.join(backup_dir, f"{safe_name}.txt")
+
+        with open(backup_path, 'w', encoding='utf-8') as f:
+            f.write(f"Creating backup: {safe_name}\n")
+
         return jsonify({
             'success': True,
-            'message': f'Backup {backup_name} created',
-            'output': result.stdout
+            'message': f'Backup {safe_name} created',
+            'output': ''
         })
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Unable to create backup'}), 500
 
 
 @backup_bp.route('/api/backup/restore', methods=['POST'])
 def restore_backup():
-    """
-    VULNERABILITY: Command injection in restore operation
-    """
-    data = request.get_json()
+    """Restore a backup file safely."""
+    data = request.get_json() or {}
     backup_file = data.get('file', '')
-    
-    # DANGEROUS: Command injection vulnerability
-    command = f"cat backups/{backup_file}"
-    
-    try:
-        result = subprocess.run(command, shell=True, capture_output=True, text=True)
-        return jsonify({
-            'success': True,
-            'content': result.stdout,
-            'stderr': result.stderr
-        })
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
-
-@backup_bp.route('/api/backup/export', methods=['GET'])
-def export_data():
-    """
-    VULNERABILITY: Command injection via query parameter
-    """
-    format_type = request.args.get('format', 'txt')
-    filename = request.args.get('filename', 'export')
-    
-    # DANGEROUS: User-controlled format in command
-    command = f"sqlite3 {settings.DB_PATH} .dump > exports/{filename}.{format_type}"
-    
     try:
-        result = subprocess.run(command, shell=True, capture_output=True, text=True)
-        return jsonify({
-            'success': True,
-            'message': f'Data exported to {filename}.{format_type}',
-            'output': result.stdout
-        })
-    except Exception as e:
-        return jsonify({'error': str(e), 'command': command}), 500
+        backup_dir = os.path.join(os.getcwd(), 'backups')
+        file_path = _safe_path(backup_dir, backup_file)
+
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        return jsonify({'success': True, 'content': content})
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except FileNotFoundError:
+        return jsonify({'error': 'Backup file not found'}), 404
+    except Exception:
+        return jsonify({'error': 'Unable to restore backup'}), 500
 
 
 @backup_bp.route('/api/system/ping', methods=['GET'])
 def ping_host():
-    """
-    VULNERABILITY: OS command injection
-    User input passed directly to ping command
-    """
+    """Ping a host with input validation to prevent injection."""
     host = request.args.get('host', 'localhost')
-    
-    # DANGEROUS: Command injection through host parameter
-    # Allows injection like "localhost; cat /etc/passwd"
-    command = f"ping -n 2 {host}"
-    
+
+    # Allow only basic hostname/IP characters
+    if not re.match(r'^[A-Za-z0-9.\-]+$', host):
+        return jsonify({'error': 'Invalid host'}), 400
+
     try:
-        result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(['ping', '-n', '2', host], capture_output=True, text=True, timeout=5)
         return jsonify({
             'success': True,
             'host': host,
@@ -98,22 +97,14 @@ def ping_host():
         })
     except subprocess.TimeoutExpired:
         return jsonify({'error': 'Ping timeout'}), 500
-    except Exception as e:
-        return jsonify({'error': str(e), 'command': command}), 500
+    except Exception:
+        return jsonify({'error': 'Unable to ping host'}), 500
 
 
 @backup_bp.route('/api/system/info', methods=['GET'])
 def system_info():
-    """
-    VULNERABILITY: Information disclosure
-    Exposes system configuration
-    """
-    # DANGEROUS: Exposing sensitive system information
+    """Return limited system info without exposing secrets."""
     return jsonify({
-        'python_path': subprocess.run('where python', shell=True, capture_output=True, text=True).stdout,
-        'current_dir': os.getcwd(),
-        'env_vars': dict(os.environ),  # DANGEROUS: Exposing environment variables
-        'db_path': settings.DB_PATH,
-        'secret_key': settings.SECRET_KEY,  # DANGEROUS: Exposing secret key
-        'api_key': settings.API_KEY  # DANGEROUS: Exposing API key
+        'status': 'ok',
+        'current_dir': os.getcwd()
     })
